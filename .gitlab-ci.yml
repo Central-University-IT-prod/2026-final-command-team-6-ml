@@ -1,0 +1,86 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_HOST: "tcp://docker:2376"
+  DOCKER_CERT_PATH: "/certs/client"
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_BUILDKIT: "1"
+  REGISTRY: $CI_REGISTRY
+  IMAGE_NAME: "$CI_PROJECT_PATH"
+  TAG: $CI_COMMIT_REF_NAME
+  CACHE_TAG: "cache-${CI_COMMIT_REF_NAME}"
+
+build:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  before_script:
+    - apk add --no-cache bash curl
+    - until docker info; do sleep 1; done
+    - echo "$CI_REGISTRY_PASSWORD" | docker login $CI_REGISTRY -u $CI_REGISTRY_USER --password-stdin
+  script:
+    - docker pull ${REGISTRY}/${IMAGE_NAME}:${CACHE_TAG} || true
+
+    - >
+      docker build
+      --cache-from "${REGISTRY}/${IMAGE_NAME}:${CACHE_TAG}"
+      --tag "${REGISTRY}/${IMAGE_NAME}:${TAG}"
+      --tag "${REGISTRY}/${IMAGE_NAME}:${CACHE_TAG}"
+      -f Dockerfile
+      .
+
+    - docker push ${REGISTRY}/${IMAGE_NAME}:${TAG}
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        docker tag ${REGISTRY}/${IMAGE_NAME}:${TAG} ${REGISTRY}/${IMAGE_NAME}:deploy
+        docker push ${REGISTRY}/${IMAGE_NAME}:deploy
+        docker tag ${REGISTRY}/${IMAGE_NAME}:${TAG} ${REGISTRY}/${IMAGE_NAME}:sha-${CI_COMMIT_SHORT_SHA}
+        docker push ${REGISTRY}/${IMAGE_NAME}:sha-${CI_COMMIT_SHORT_SHA}
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH'
+      when: on_success
+    - when: never
+
+
+.ssh:
+  image: kroniak/ssh-client:3.19
+  variables:
+    SSH_HOST: "$ENV_ML_SSH_HOST"
+    SSH_USER: "$ENV_ML_SSH_USER"
+    SSH_ADDRESS: "$ENV_ML_SSH_USER@$ENV_ML_SSH_HOST"
+  before_script:
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - echo -e "Host *\n\tStrictHostKeyChecking no\n\n" > ~/.ssh/config && chmod 600 ~/.ssh/config
+    - echo "$ENV_ML_PRIVATE_KEY_BASE64" | base64 -d > ~/.ssh/id_rsa && chmod 400 ~/.ssh/id_rsa
+    - ssh-agent sh -c "ssh-add ~/.ssh/id_rsa"
+    - ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+
+
+deploy:
+  extends: .ssh
+  stage: deploy
+  variables:
+    COMPOSE_BASE: "docker compose -f ~/sentiment-ml/docker-compose.yml"
+    PRUNE_COMMAND: "docker system prune -af"
+  script:
+    - ssh "$SSH_ADDRESS" "mkdir -p ~/sentiment-ml"
+    - scp docker-compose.yml "$SSH_ADDRESS:~/sentiment-ml/docker-compose.yml"
+    - |
+      ssh "$SSH_ADDRESS" "
+        echo '$CI_REGISTRY_PASSWORD' | docker login '$CI_REGISTRY' --username '$CI_REGISTRY_USER' --password-stdin &&
+        $COMPOSE_BASE pull &&
+        $COMPOSE_BASE up -d
+      "
+
+
+    - ssh "$SSH_ADDRESS" "$PRUNE_COMMAND"
+  rules:
+     - if: '$CI_COMMIT_REF_NAME == "master"'
